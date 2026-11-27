@@ -1,9 +1,12 @@
+
 import os
 import sqlite3
 import logging
+import threading
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+from flask import Flask, jsonify
 
 from telegram import (
     Update,
@@ -22,6 +25,8 @@ from telegram.ext import (
     filters
 )
 
+# ---------------- CONFIGURATION ----------------
+
 load_dotenv()
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -29,7 +34,10 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 
 DB = "vipul_bot.db"
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
 
 DEFAULTS = {
     "welcome": "Hey {name}! ❤️\n\nWelcome to our Telegram Community! 🎉",
@@ -41,14 +49,44 @@ DEFAULTS = {
 }
 
 
+# ---------------- RENDER WEB SERVER ----------------
+
+web_app = Flask(__name__)
+
+
+@web_app.route("/")
+def home():
+    return "VIPUL TELEGRAM BOT IS RUNNING! ❤️", 200
+
+
+@web_app.route("/health")
+def health():
+    return jsonify({
+        "status": "online",
+        "bot": "VIPUL BOT"
+    }), 200
+
+
+def run_web_server():
+    port = int(os.environ.get("PORT", 10000))
+
+    web_app.run(
+        host="0.0.0.0",
+        port=port,
+        threaded=True,
+        use_reloader=False
+    )
+
+
 # ---------------- DATABASE ----------------
 
 def database():
-    return sqlite3.connect(DB)
+    return sqlite3.connect(DB, timeout=30)
 
 
 def setup():
     with database() as con:
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -102,13 +140,18 @@ def set_setting(key, value):
 
 def record(user, event):
     with database() as con:
+
         con.execute("""
             INSERT INTO members(user_id, name, username)
             VALUES (?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
-            name=excluded.name,
-            username=excluded.username
-        """, (user.id, user.full_name, user.username or ""))
+                name=excluded.name,
+                username=excluded.username
+        """, (
+            user.id,
+            user.full_name,
+            user.username or ""
+        ))
 
         column = "joins" if event == "JOIN" else "leaves"
 
@@ -247,7 +290,9 @@ async def buttons(update, context):
         )
 
     elif data == "stats":
+
         with database() as con:
+
             users = con.execute(
                 "SELECT COUNT(*) FROM members"
             ).fetchone()[0]
@@ -263,7 +308,7 @@ async def buttons(update, context):
         await query.message.reply_text(
             "📊 BOT STATISTICS\n\n"
             f"👥 Users: {users}\n"
-            f"📩 Joins: {joins}\n"
+            f"📩 Join Requests: {joins}\n"
             f"🚪 Leaves: {leaves}"
         )
 
@@ -280,27 +325,31 @@ async def save_edit(update, context):
 
     if not await is_channel_admin(context, user.id):
         context.user_data.pop("editing", None)
-        await update.message.reply_text("⛔ Admin access required.")
+
+        await update.message.reply_text(
+            "⛔ Admin access required."
+        )
         return
 
     value = update.message.text.strip()
 
     if not value:
-        await update.message.reply_text("Empty value not allowed.")
+        await update.message.reply_text(
+            "Empty value not allowed."
+        )
         return
 
     if key in ("channel", "panel", "register", "contact"):
-        if not value.startswith(("https://", "http://")):
-            await update.message.reply_text(
-                "❌ Valid HTTPS URL भेजें। उदाहरण: https://t.me/username"
-            )
-            return
 
         parsed = urlparse(value)
 
-        if not parsed.netloc or parsed.scheme != "https":
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+        ):
             await update.message.reply_text(
-                "❌ कृपया सही HTTPS URL भेजें।"
+                "❌ कृपया सही HTTPS URL भेजें।\n"
+                "उदाहरण: https://t.me/username"
             )
             return
 
@@ -317,33 +366,44 @@ async def save_edit(update, context):
 
 async def cancel(update, context):
     context.user_data.pop("editing", None)
-    await update.message.reply_text("❎ Editing cancelled.")
+
+    await update.message.reply_text(
+        "❎ Editing cancelled."
+    )
 
 
 # ---------------- INLINE URL BUTTONS ----------------
 
 def get_buttons():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "✈️ JOIN TELEGRAM CHANNEL",
-            url=get_setting("channel")
-        )],
-        [InlineKeyboardButton(
-            "📝 REGISTER NOW",
-            url=get_setting("register")
-        )],
-        [InlineKeyboardButton(
-            "🎮 OPEN YOUR PANEL",
-            url=get_setting("panel")
-        )],
-        [InlineKeyboardButton(
-            "💬 CONTACT VIPUL",
-            url=get_setting("contact")
-        )]
+        [
+            InlineKeyboardButton(
+                "✈️ JOIN TELEGRAM CHANNEL",
+                url=get_setting("channel")
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "📝 REGISTER NOW",
+                url=get_setting("register")
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🎮 OPEN YOUR PANEL",
+                url=get_setting("panel")
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "💬 CONTACT VIPUL",
+                url=get_setting("contact")
+            )
+        ]
     ])
 
 
-# ---------------- WELCOME ----------------
+# ---------------- WELCOME / JOIN REQUEST ----------------
 
 async def join_request(update, context):
     request = update.chat_join_request
@@ -361,8 +421,12 @@ async def join_request(update, context):
             text=text,
             reply_markup=get_buttons()
         )
+
     except Exception as e:
-        logging.warning("Welcome DM failed: %s", e)
+        logging.warning(
+            "Welcome DM failed: %s",
+            e
+        )
 
 
 # ---------------- LEAVE ----------------
@@ -370,6 +434,7 @@ async def join_request(update, context):
 def status(member):
     if member.status == "restricted":
         return "member" if member.is_member else "left"
+
     return member.status
 
 
@@ -399,32 +464,56 @@ async def member_update(update, context):
             text=text,
             reply_markup=get_buttons()
         )
+
     except Exception as e:
-        logging.warning("Leave DM failed: %s", e)
+        logging.warning(
+            "Leave DM failed: %s",
+            e
+        )
 
 
-# ---------------- START ----------------
+# ---------------- START COMMAND ----------------
 
 async def start(update, context):
     await update.message.reply_text(
         "Welcome to VIPUL BOT! ❤️\n\n"
-        "Admin access के लिए /admin भेजें।"
+        "Admin access के लिए /admin भेजें."
     )
 
 
-# ---------------- RUN ----------------
+# ---------------- MAIN ----------------
 
 def main():
+
     if not TOKEN or not CHANNEL_ID:
-        raise ValueError("Configure BOT_TOKEN and CHANNEL_ID")
+        raise ValueError(
+            "Configure BOT_TOKEN and CHANNEL_ID"
+        )
 
     setup()
 
+    # Start HTTP server for Render
+    server_thread = threading.Thread(
+        target=run_web_server,
+        daemon=True
+    )
+
+    server_thread.start()
+
+    # Start Telegram bot
     app = ApplicationBuilder().token(TOKEN).build()
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("admin", admin))
-    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(
+        CommandHandler("start", start)
+    )
+
+    app.add_handler(
+        CommandHandler("admin", admin)
+    )
+
+    app.add_handler(
+        CommandHandler("cancel", cancel)
+    )
 
     app.add_handler(
         CallbackQueryHandler(buttons)
@@ -453,7 +542,11 @@ def main():
     )
 
     print("VIPUL BOT STARTED!")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    print("VIPUL WEB SERVER STARTED!")
+
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES
+    )
 
 
 if __name__ == "__main__":
